@@ -36,9 +36,14 @@ jobs:
           chat_completion = LiteLLMAIHandler.chat_completion
           transport = LiteLLMAIHandler._acompletion
 
+          def model_deadline(model):
+              return 300 if model == "openai/mimo-v2.6-pro" else 150
+
           @wraps(transport)
           async def measured_transport(self, *args, **kwargs):
               model = kwargs["model"]
+              if model == "openai/mimo-v2.6-pro":
+                  kwargs["timeout"] = model_deadline(model)
               try:
                   estimate = litellm.token_counter(model=model, messages=kwargs["messages"])
               except Exception:
@@ -65,7 +70,7 @@ jobs:
               start = time.monotonic()
               outcome = "error"
               try:
-                  async with asyncio.timeout(150):
+                  async with asyncio.timeout(model_deadline(model)):
                       result = await chat_completion(self, model, *args, **kwargs)
                   outcome = "success"
                   return result
