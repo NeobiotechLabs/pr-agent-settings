@@ -1,0 +1,36 @@
+name: DYN810 review model experiment
+on:
+  push:
+    branches: [dyn810-review-matrix]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        budget: [16000, 24000]
+        flash: [150, 200]
+        pro: [150, 300]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Replay review without publication
+        env:
+          REVIEW_PAT: ${{ secrets.GIT_PAT }}
+          OPENAI_API_KEY: ${{ secrets.GLOBAL_LLM_API_KEY }}
+          OPENAI_API_BASE: https://token-plan-sgp.xiaomimimo.com/v1
+          BUDGET: ${{ matrix.budget }}
+          FLASH: ${{ matrix.flash }}
+          PRO: ${{ matrix.pro }}
+        run: |
+          docker run --rm --entrypoint python \
+            -v "$PWD/scripts/replay810.py:/bench/replay810.py:ro" \
+            -v "$PWD/.github/workflows/global-review.yml:/bench/global-review.yml:ro" \
+            -e "github.user_token=$REVIEW_PAT" -e config.global_settings_repo=pr-agent-settings \
+            -e OPENAI_API_BASE -e OPENAI_API_KEY -e BUDGET -e FLASH -e PRO \
+            pragent/pr-agent@sha256:548e894a88071180832b2f4233f734d0acd0db1a879e2fcbaa70bac8b8372ebe /bench/replay810.py
