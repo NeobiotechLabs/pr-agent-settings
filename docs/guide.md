@@ -22,7 +22,7 @@
 
 ---
 
-리뷰 모델별 실행을 150초로 제한한다. 기본 MiMo Flash가 시간 초과되면 같은 API 키를 사용하는 MiMo Pro로 전환한다. 두 모델 호출이 모두 실패하면 리뷰 워크플로도 실패한다.
+모델 호출의 기본 경과 시간 제한은 150초이고 MiMo Pro의 읽기·경과 시간 제한은 300초다. 기본 MiMo Flash가 시간 초과되면 같은 API 키를 사용하는 MiMo Pro로 전환한다. 두 모델 호출이 모두 실패하면 리뷰 워크플로도 실패한다.
 
 ## 2. 사전 준비 사항 (Prerequisites)
 작업을 시작하기 전 아래의 정보와 권한이 준비되어 있어야 합니다.
@@ -108,20 +108,63 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/pr-agent-deadline.py" <<'PYTHON'
           import asyncio
+          import json
+          import time
           from functools import wraps
 
+          import litellm
           from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
           from pr_agent.servers.github_action_runner import main
 
           chat_completion = LiteLLMAIHandler.chat_completion
+          transport = LiteLLMAIHandler._acompletion
+
+          def model_deadline(model):
+              return 300 if model == "openai/mimo-v2.6-pro" else 150
+
+          @wraps(transport)
+          async def measured_transport(self, *args, **kwargs):
+              model = kwargs["model"]
+              if model == "openai/mimo-v2.6-pro":
+                  kwargs["timeout"] = model_deadline(model)
+              try:
+                  estimate = litellm.token_counter(model=model, messages=kwargs["messages"])
+              except Exception:
+                  estimate = None
+              metrics = dict(model=model, estimated_input_tokens=estimate, outcome="error")
+              start = time.monotonic()
+              try:
+                  response = await transport(self, *args, **kwargs)
+                  metrics["outcome"] = "success"
+                  usage = getattr(response, "usage", None)
+                  for field in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                      metrics["actual_" + field] = getattr(usage, field, None)
+                  return response
+              except (asyncio.CancelledError, Exception) as exc:
+                  metrics["outcome"] = "cancelled" if isinstance(exc, asyncio.CancelledError) else (
+                      "timeout" if isinstance(exc, (TimeoutError, litellm.Timeout)) else "error")
+                  raise
+              finally:
+                  metrics["elapsed_s"] = round(time.monotonic() - start, 3)
+                  print("review_transport " + json.dumps(metrics), flush=True)
 
           @wraps(chat_completion)
-          async def chat_with_deadline(self, *args, **kwargs):
-              # The transport timeout can reset on keep-alive traffic.
-              # TimeoutError advances PR-Agent to the next configured model.
-              async with asyncio.timeout(150):
-                  return await chat_completion(self, *args, **kwargs)
+          async def chat_with_deadline(self, model, *args, **kwargs):
+              start = time.monotonic()
+              outcome = "error"
+              try:
+                  async with asyncio.timeout(model_deadline(model)):
+                      result = await chat_completion(self, model, *args, **kwargs)
+                  outcome = "success"
+                  return result
+              except (TimeoutError, litellm.Timeout):
+                  outcome = "timeout"
+                  raise
+              finally:
+                  print("review_call " + json.dumps(dict(model=model, outcome=outcome,
+                        elapsed_s=round(time.monotonic() - start, 3))), flush=True)
 
+          LiteLLMAIHandler._acompletion = measured_transport
           LiteLLMAIHandler.chat_completion = chat_with_deadline
           main()
           PYTHON
