@@ -18,7 +18,7 @@ retry_same_model_on_timeout = false
 custom_model_max_tokens = 131072
 # 2026-11-02: 기본값 32000은 큰 PR에서 28k+ 전체 diff를 그대로 전송 → MiMo 게이트웨이에서
 # /review 생성이 13분+ 행(hang), ai_timeout 미발동(read-timeout은 keep-alive로 리셋) → job cancelled (NDI#5, pro/flash 동일 재현).
-# diff 압축을 유도해 프롬프트를 절반 이하로 축소 (모델 자체 컨텍스트는 1M으로 여유 있음 — 품질 저하 최소화)
+# 공통 예산. 전역 워크플로의 /review는 청크·커버리지 표시가 켜져 있을 때만 10000으로 더 제한.
 max_model_tokens = 16000
 # 리뷰 출력 언어: 한국어
 response_language = "ko"
@@ -33,3 +33,6 @@ api_base = "https://token-plan-sgp.xiaomimimo.com/v1"
 [pr_reviewer]
 # AI 리뷰어의 성격 설정 (주의: 섹션명은 pr_review가 아니라 pr_reviewer)
 require_score_review = true
+enable_large_pr_chunking = true
+max_number_of_calls = 3
+enable_review_coverage_footer = true

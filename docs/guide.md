@@ -1,7 +1,7 @@
 # [가이드] Organization 전역 AI PR 자동 리뷰 시스템 구축 및 연동 (Qodo Merge)
 
 * **작성일**: 2026-07-22
-* **마지막 수정**: 2026-11-02 — mimo-v2.6-pro의 큰 diff 무응답 행(hang)으로 primary를 mimo-v2.6-flash로 전환(flash도 동일 재현 → 모델 원인 아님), `max_model_tokens = 16000`으로 큰 diff 압축 유도
+* **마지막 수정**: 2026-12-02 — 큰 `/review` 요청에 작은 토큰 예산과 네이티브 청킹 적용
 * **문서 목적**: Gemini Code Assist 서비스 중단에 따른 대체재로, 보유 중인 프론티어 LLM API(GLM/MiniMax)와 오픈소스 Qodo Merge(구 PR-Agent)를 결합하여 **Organization 내 모든 Repository에 AI PR 리뷰 시스템을 일괄 적용**하는 방법을 안내합니다.
 
 ---
@@ -23,6 +23,12 @@
 ---
 
 모델 호출의 기본 경과 시간 제한은 150초이고 MiMo Pro의 읽기·경과 시간 제한은 300초다. 기본 MiMo Flash가 시간 초과되면 같은 API 키를 사용하는 MiMo Pro로 전환한다. 두 모델 호출이 모두 실패하면 리뷰 워크플로도 실패한다.
+
+`/review`는 청킹과 커버리지 표시가 모두 켜져 있을 때 호출당 계획 예산을 최대 10,000 토큰으로 낮춘다(`config.max_model_tokens`에 더 낮은 값이 있으면 유지). 전체 diff가 한 번에 들어가지 않으면 PR-Agent가 최대 3개 청크를 병렬 검토하고, 실패 청크만 폴백에서 재시도한다. 대상 저장소에서 3 미만으로 지정한 청크 한도는 유지하지만 3을 초과할 수는 없다. 예산 때문에 빠진 파일이나 축소된 패치는 리뷰 본문에 표시된다. 실제 변경 줄이 있지만 재구성 실패나 예산 초과 등으로 전송할 코드 패치가 하나도 없으면 모델 호출 없이 실패한다. 파일이 없거나 내용 변경 없는 이름 변경, 전체 파일 삭제만 있는 경우 등은 기존 방식으로 처리한다. 파일명이나 읽기 실패 안내만 들어 있는 청크는 모델에 보내지 않고 미검토로 처리한다. 폴백 후에도 실패한 청크가 있으면 필수 체크는 실패하며, 성공한 코드 청크가 있을 때만 부분 리뷰를 게시한다. `/describe`의 예산과 모델별 시간 제한은 바뀌지 않는다.
+
+PR-Agent의 구조화된 `review` 출력은 GitHub Actions가 제공하는 현재 스텝의 `GITHUB_OUTPUT` 파일에만 기록한다. 상위 디렉터리나 다른 러너 파일은 컨테이너에 쓰기 가능하게 공유하지 않는다.
+
+일부 파일에만 사용 가능한 패치가 없으면 다른 파일의 리뷰는 유지하되, 패치가 없는 파일을 본문과 구조화된 커버리지에 미검토로 명시한다. 이 경우 GitHub Actions의 `review` JSON에도 기존 리뷰 필드를 유지한 채 `coverage.files_not_reviewed`와 `coverage.files_partially_reviewed`를 함께 기록한다.
 
 ## 2. 사전 준비 사항 (Prerequisites)
 작업을 시작하기 전 아래의 정보와 권한이 준비되어 있어야 합니다.
@@ -61,7 +67,7 @@ retry_same_model_on_timeout = false
 custom_model_max_tokens = 131072
 # 2026-11-02: 기본값 32000은 큰 PR에서 28k+ 전체 diff를 그대로 전송 → MiMo 게이트웨이에서
 # /review 생성이 13분+ 행(hang), ai_timeout 미발동(read-timeout은 keep-alive로 리셋) → job cancelled (NDI#5, pro/flash 동일 재현).
-# diff 압축을 유도해 프롬프트를 절반 이하로 축소 (모델 자체 컨텍스트는 1M으로 여유 있음 — 품질 저하 최소화)
+# 공통 예산. 전역 워크플로의 /review는 청크·커버리지 표시가 켜져 있을 때만 10000으로 더 제한.
 max_model_tokens = 16000
 # 리뷰 출력 언어: 한국어
 response_language = "ko"
@@ -76,6 +82,9 @@ api_base = "https://token-plan-sgp.xiaomimimo.com/v1"
 [pr_reviewer]
 # AI 리뷰어의 성격 설정 (주의: 섹션명은 pr_review가 아니라 pr_reviewer)
 require_score_review = true
+enable_large_pr_chunking = true
+max_number_of_calls = 3
+enable_review_coverage_footer = true
 ```
 
 3. 이어서 `.github/workflows/global-review.yml` 경로에 워크플로우 파일을 생성하고 아래 코드를 작성합니다.
@@ -96,7 +105,7 @@ concurrency:
 jobs:
   pr_agent_job:
     runs-on: ubuntu-latest
-    # 설명과 리뷰 각각 최대 두 모델을 호출할 수 있으므로 실행 준비 시간을 포함해 15분을 둔다.
+    # 설명과 리뷰 각각 기본 모델·폴백 두 단계까지 실행한다. 리뷰 청크는 단계별 병렬 실행된다.
     timeout-minutes: 15
     permissions:
       issues: write
@@ -109,15 +118,129 @@ jobs:
           cat > "$RUNNER_TEMP/pr-agent-deadline.py" <<'PYTHON'
           import asyncio
           import json
+          import re
           import time
+          from contextvars import ContextVar
           from functools import wraps
 
           import litellm
           from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
+          from pr_agent.algo.token_budget import FallbackEligibleError
+          from pr_agent.algo.types import EDIT_TYPE
+          from pr_agent.config_loader import get_settings
           from pr_agent.servers.github_action_runner import main
+          from pr_agent.tools import pr_reviewer
 
+          PRReviewer = pr_reviewer.PRReviewer
           chat_completion = LiteLLMAIHandler.chat_completion
           transport = LiteLLMAIHandler._acompletion
+          run_review = PRReviewer.run
+          prepare_prediction = PRReviewer._prepare_prediction
+          get_prediction = PRReviewer._get_prediction
+          prepare_pr_review = PRReviewer._prepare_pr_review
+          github_action_output = pr_reviewer.github_action_output
+          omitted_patch_coverage = ContextVar("omitted_patch_coverage", default=None)
+          changed_line = re.compile(r"(?m)^__new hunk__\n(?:[0-9]+ [^\n]*\n)*[0-9]+ \+|^__old hunk__\n(?: [^\n]*\n)*-")
+          patch_hunk = re.compile(r"(?m)^@@ -\d")
+          patch_unavailable = "No changed code patch was available in the /review request; no code was reviewed."
+
+          def missing_changed_patch(file):
+              return file.edit_type != EDIT_TYPE.DELETED and (
+                  file.content_fetch_failed or (
+                      ((file.num_plus_lines or 0) > 0 or (file.num_minus_lines or 0) > 0)
+                      and not patch_hunk.search(file.patch or "")
+                  )
+              )
+
+          def has_code_changes(files):
+              return any(missing_changed_patch(file) or (
+                  file.edit_type != EDIT_TYPE.DELETED and patch_hunk.search(file.patch or "")
+              ) for file in files or ())
+
+          @wraps(prepare_prediction)
+          async def require_review_result(self, model):
+              result = await prepare_prediction(self, model)
+              # The pinned reviewer can skip before _get_prediction when patch reconstruction is empty.
+              if not self.prediction and has_code_changes(await asyncio.to_thread(self.git_provider.get_diff_files)):
+                  raise FallbackEligibleError(patch_unavailable)
+              return result
+
+          @wraps(get_prediction)
+          async def require_reviewable_patch(self, model, patches_diff=None):
+              diff = self.patches_diff if patches_diff is None else patches_diff
+              if not changed_line.search(diff or ""):
+                  # A notice-only chunk must never become a cached successful prediction.
+                  if patches_diff is not None:
+                      raise FallbackEligibleError("Review chunk contained no changed code; it was not sent to the model.")
+                  if has_code_changes(await asyncio.to_thread(self.git_provider.get_diff_files)):
+                      raise FallbackEligibleError(patch_unavailable)
+              return await get_prediction(self, model, patches_diff)
+
+          @wraps(github_action_output)
+          def write_review_coverage(data, key):
+              coverage = omitted_patch_coverage.get()
+              if key == "review" and coverage is not None and isinstance(data, dict):
+                  review = data.get(key)
+                  if isinstance(review, dict) and review:
+                      data = {**data, key: {**review, "coverage": coverage}}
+              return github_action_output(data, key)
+
+          @wraps(prepare_pr_review)
+          def disclose_missing_patches(self):
+              missing = [file.filename for file in self.git_provider.get_diff_files() or ()
+                         if missing_changed_patch(file)]
+              if not missing:
+                  return prepare_pr_review(self)
+              # Report the gap to native coverage and finding-state reconciliation, not to the model.
+              self.remaining_files_list = list(dict.fromkeys([*missing, *self.remaining_files_list]))
+              settings = get_settings()
+              previous_footer = settings.pr_reviewer.enable_review_coverage_footer
+              coverage_token = omitted_patch_coverage.set({
+                  "files_not_reviewed": list(self.remaining_files_list),
+                  "files_partially_reviewed": list(self.partial_files_list),
+              })
+              try:
+                  settings.set("pr_reviewer.enable_review_coverage_footer", True)
+                  review = prepare_pr_review(self)
+              finally:
+                  omitted_patch_coverage.reset(coverage_token)
+                  settings.set("pr_reviewer.enable_review_coverage_footer", previous_footer)
+              # The pinned footer attributes omissions solely to budget; some patches could not be reconstructed.
+              before, marker, after = review.rpartition(
+                  "\n⚠️ **Review coverage:** The following files were not included in this review because of the token budget:\n"
+              )
+              if not marker:
+                  return review
+              review = (before + "\n⚠️ **Review coverage:** The following files were not reviewed "
+                        "(no usable patch or token budget exceeded):\n" + after)
+              if self._pending_sink_output:
+                  tool, payload, _ = self._pending_sink_output
+                  self._pending_sink_output = (tool, payload, review)
+              return review
+
+          @wraps(run_review)
+          async def run_bounded_review(self):
+              settings = get_settings()
+              reviewer = settings.pr_reviewer
+              if not reviewer.enable_large_pr_chunking:
+                  return await run_review(self)
+
+              previous_budget = settings.config.max_model_tokens
+              previous_errors = settings.config.propagate_tool_errors
+              previous_calls = reviewer.max_number_of_calls
+              try:
+                  settings.set("pr_reviewer.max_number_of_calls", min(int(previous_calls), 3))
+                  # Do not shrink the budget if a repository disabled coverage disclosure.
+                  if reviewer.enable_review_coverage_footer:
+                      budget = int(previous_budget or 0)
+                      settings.set("config.max_model_tokens", min(budget, 10_000) if budget > 0 else 10_000)
+                  # Once fallback is exhausted, a partial review must still fail the required check.
+                  settings.set("config.propagate_tool_errors", True)
+                  return await run_review(self)
+              finally:
+                  settings.set("config.max_model_tokens", previous_budget)
+                  settings.set("config.propagate_tool_errors", previous_errors)
+                  settings.set("pr_reviewer.max_number_of_calls", previous_calls)
 
           def model_deadline(model):
               return 300 if model == "openai/mimo-v2.6-pro" else 150
@@ -166,13 +289,20 @@ jobs:
 
           LiteLLMAIHandler._acompletion = measured_transport
           LiteLLMAIHandler.chat_completion = chat_with_deadline
+          PRReviewer.run = run_bounded_review
+          PRReviewer._prepare_prediction = require_review_result
+          PRReviewer._get_prediction = require_reviewable_patch
+          PRReviewer._prepare_pr_review = disclose_missing_patches
+          pr_reviewer.github_action_output = write_review_coverage
           main()
           PYTHON
 
           docker run --rm --entrypoint python \
             --mount "type=bind,src=$RUNNER_TEMP/pr-agent-deadline.py,dst=/tmp/pr-agent-deadline.py,readonly" \
             --mount "type=bind,src=$GITHUB_EVENT_PATH,dst=/tmp/pr-agent-event.json,readonly" \
+            --mount "type=bind,src=$GITHUB_OUTPUT,dst=/app/pr-agent-output" \
             --env GITHUB_EVENT_NAME --env GITHUB_EVENT_PATH=/tmp/pr-agent-event.json \
+            --env GITHUB_OUTPUT=/app/pr-agent-output \
             --env GITHUB_TOKEN --env OPENAI_API_KEY --env MINIMAX_API_KEY --env OPENAI_API_BASE \
             --env 'github_action_config.auto_review=true' --env 'github_action_config.auto_describe=true' \
             --env 'github_action_config.auto_improve=false' --env 'github_action_config.handle_push_trigger=true' \
